@@ -1,49 +1,27 @@
-# Лабораторная работа №1 — вариант 26
+# Лабораторная работа № 4 · Вариант 40
 
-## Eco.MaxMin
+**SJF с вытеснением (Shortest Remaining Time First, SRTF)** на Raspberry Pi 3B, AArch64 bare metal. Компонент [Eco.TaskScheduler1Lab](work/Eco.TaskScheduler1Lab/SourceFiles/CEcoTaskScheduler1Lab.c) выбирает готовую задачу с наименьшим остатком. [MySimpleEcoOS](work/MySimpleEcoOS/SourceFiles/MySimpleEcoOS.c) автоматически запускает встроенный UnitTest.
 
-Компонент ACOM для вычисления максимального и минимального значений из двух чисел. Реализован на языке C.
+## Сборка и запуск на macOS
 
-Интерфейс `IEcoMaxMin` содержит методы `Max` и `Min` для типов `int`, `long`, `float`, `double` и `long double`. Вызов методов выполняется через интерфейс компонента. Для создания компонента используется фабрика ACOM.
+Репозиторий содержит исходники. Образ ядра и статические библиотеки создаются при сборке.
 
-## Структура проекта
+Внешние зависимости для Apple Silicon — **Eco.Framework_20261201**, комплект Eco **aarch64-none-elf-gcc 13.2.0** с **GNU Binutils 2.42**, **GNU Make 3.81** и **xPack QEMU ARM 8.2.2-1** с Cocoa. Настройте `ECO_FRAMEWORK`, `ECO_TOOLCHAIN` и `QEMU` по [инструкции](BUILD_REQUIREMENTS.md).
 
-- `SharedFiles/IEcoMaxMin.h` — интерфейс компонента.
-- `SourceFiles/CEcoMaxMin.c` — реализация методов.
-- `SourceFiles/CEcoMaxMinFactory.c` — фабрика компонента.
-- `UnitTestFiles/SourceFiles/EcoMaxMin.c` — консольный тестовый клиент.
-- `AssemblyFiles/Mac/clang_arm64/Makefile` — сборка под macOS ARM64.
-- `Eco_MaxMin_report.pdf` - репорт с тестами.
+Из корня проекта выполните
 
-## Сборка и тестирование
-
-Необходимы Apple Command Line Tools и установленный `Eco.Framework` с библиотеками для `Mac/arm64`.
-
-В корне проекта:
-
-```bash
-export ECO_FRAMEWORK="$HOME/Downloads/Eco_labs/Eco.Framework"
-make -C AssemblyFiles/Mac/clang_arm64 test
+```sh
+./build.sh && ./run_macos.sh
 ```
 
-После успешного выполнения программа выводит:
+После сборки повторный запуск выполняется командой `./run_macos.sh`. Для выхода нажмите ⌘Q в окне QEMU.
 
-```text
-PASS: 12 Eco.MaxMin UnitTest checks
-```
+## Что видно на экране
 
-Проверяются операции над пятью числовыми типами, включая отрицательные и равные значения. Тестовый клиент получает компонент через `IEcoInterfaceBus1` и вызывает методы интерфейса `IEcoMaxMin`.
+На экране 640×480 последовательно появляются проверки ACOM, проверка контекста CPU и шесть сценариев SRTF. Примерно через 20 секунд открывается **Summary**. Ожидается **24/24** (9 ACOM, 9 CPU, 6 SRTF), **15** переключений между задачами и **3** вытеснения в сценариях SRTF. Счётчик IRQ продолжает расти. Сводка, проверки и история повторяются автоматически.
 
-Результаты сборки находятся в `BuildFiles/Mac/arm64/`:
+В таблице Arrival, Burst и Remaining указаны в квантах C1 (около 100 мс). CPU ms показывает измеренное время владения процессором. В истории цифра обозначает номер задачи, дефис — простой. Во втором сценарии начало `1 1 2 1 3 3 1` показывает два вытеснения и два возобновления T1. При равном остатке текущая задача продолжает работу.
 
-- `StaticRelease/` — статическая библиотека компонента (`.a`);
-- `UnitTest/EcoMaxMin` — исполняемый тестовый клиент.
+## Входные данные
 
-Для очистки результатов сборки:
-
-```bash
-make -C AssemblyFiles/Mac/clang_arm64 clean
-```
-## Evidence
-<img width="450" height="218" alt="image" src="https://github.com/user-attachments/assets/ee181b79-32e5-42ed-90ad-03b20949eafd" />
-
+Для изменения входных данных см. массив `g_xCases` в MySimpleEcoOS.c. Первая строка служит для проверки контекста. В следующих шести строках каждая пара задаёт поступление и длительность одной из трёх задач. После изменения нужна пересборка.
