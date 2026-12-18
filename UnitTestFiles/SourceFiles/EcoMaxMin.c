@@ -26,6 +26,7 @@ typedef struct TestSink {
     uint32_t refs;
     unsigned count;
     EventRecord records[2];
+    int failSelect;
 } TestSink;
 
 static int16_t ECOCALLMETHOD Sink_QueryInterface(IEcoMaxMinEvents* me, const UGUID* iid, voidptr_t* out) {
@@ -67,7 +68,7 @@ static int16_t ECOCALLMETHOD Sink_OnCompare(IEcoMaxMinEvents* me, uint16_t opera
 static int16_t ECOCALLMETHOD Sink_OnSelect(IEcoMaxMinEvents* me, uint16_t operation, uint16_t type, uint16_t operand) {
     RecordEvent((TestSink*)me, EVENT_SELECT, operation, type, operand);
     /* Exercise delivery errors without changing the numeric result. */
-    return ERR_ECO_FAIL;
+    return ((TestSink*)me)->failSelect ? ERR_ECO_FAIL : ERR_ECO_SUCCESS;
 }
 
 static IEcoMaxMinEventsVTbl Sink_VTbl = {
@@ -115,9 +116,13 @@ static int CheckEvents(const TestSink* sink, const char* scenario,
         CHECK_CALL(method, operation, type, winner, winner, winner, 1, "equal operands"); \
     } while (0)
 
+typedef struct Totals {
+    unsigned basic, cases, cycles, steps, events;
+} Totals;
+
 /* Own the component reference until cleanup, while the test sink is still alive. */
-static int16_t CheckLab3(IEcoMaxMin* maxMin) {
-    TestSink sink = {{&Sink_VTbl}, 1, 0, {{EVENT_COMPARE, 0, 0, 0}, {EVENT_COMPARE, 0, 0, 0}}};
+static int16_t CheckLab3(IEcoMaxMin* maxMin, Totals* totals) {
+    TestSink sink = {{&Sink_VTbl}, 1, 0, {{EVENT_COMPARE, 0, 0, 0}, {EVENT_COMPARE, 0, 0, 0}}, 1};
     IEcoUnknown* sinkUnknown = 0;
     IEcoUnknown* componentUnknown = 0;
     IEcoUnknown* containerUnknown = 0;
@@ -227,9 +232,7 @@ static int16_t CheckLab3(IEcoMaxMin* maxMin) {
 
     CHECK_LAB3(point->pVTbl->Unadvise(point, cookie + 1) != 0, "reject wrong cookie");
     CHECK_CALL(MaxInt, ECO_MAXMIN_MAX, ECO_MAXMIN_INT, -5, 9, 9, 2, "second operand");
-    printf("MaxInt(-5, 9): OnCompare -> OnSelect(%u) -> 9\n", (unsigned)sink.records[1].operand);
     CHECK_CALL(MinInt, ECO_MAXMIN_MIN, ECO_MAXMIN_INT, -5, 9, -5, 1, "first operand");
-    printf("MinInt(-5, 9): OnCompare -> OnSelect(%u) -> -5\n", (unsigned)sink.records[1].operand);
 
     CHECK_CALL(MaxInt, ECO_MAXMIN_MAX, ECO_MAXMIN_INT, 9, -5, 9, 1, "first operand");
     CHECK_CALL(MaxInt, ECO_MAXMIN_MAX, ECO_MAXMIN_INT, 9, 9, 9, 1, "equal operands");
@@ -244,7 +247,7 @@ static int16_t CheckLab3(IEcoMaxMin* maxMin) {
     CHECK_METHOD(MaxLongDouble, ECO_MAXMIN_MAX, ECO_MAXMIN_LONG_DOUBLE, 2.75L, -4.5L);
     CHECK_METHOD(MinLongDouble, ECO_MAXMIN_MIN, ECO_MAXMIN_LONG_DOUBLE, -4.5L, 2.75L);
     CHECK_LAB3(sink.refs == 4, "temporary references after delivery");
-    printf("Lab 3: %u numeric and event cases passed\n", numericCases);
+    totals->cases = numericCases;
 
     previousCookie = cookie;
     CHECK_LAB3(point->pVTbl->Unadvise(point, cookie) == 0, "unsubscribe");
@@ -268,7 +271,6 @@ static int16_t CheckLab3(IEcoMaxMin* maxMin) {
     sink.count = 0;
     result = maxMin->pVTbl->MaxInt(maxMin, -5, 9);
     CHECK_LAB3(result == 9 && sink.count == 0, "no delivery after Unadvise");
-    printf("After Unadvise: MaxInt(-5, 9) = %d, events = %u\n", result, sink.count);
 
     CHECK_LAB3(sink.iface.pVTbl->QueryInterface(&sink.iface, &IID_IEcoUnknown, (void**)&sinkUnknown) == 0,
                "query sink identity again");
@@ -296,7 +298,7 @@ static int16_t CheckLab3(IEcoMaxMin* maxMin) {
         CHECK_LAB3(maxMin->pVTbl->MaxInt(maxMin, -5, 9) == 9 && sink.count == 0,
                    "cycle result without events after Unadvise");
     }
-    printf("Lab 3: %u subscription cycles passed\n", cycle - 1);
+    totals->cycles = cycle - 1;
     cycle = 0;
 
     CHECK_LAB3(point->pVTbl->Advise(point, sinkUnknown, &cookie) == 0 &&
@@ -354,6 +356,123 @@ Cleanup:
 #undef CHECK_LAB3
 
 
+
+typedef struct Source {
+    IEcoMaxMin* object;
+    IEcoUnknown* identity;
+    IEcoConnectionPointContainer* container;
+    IEcoConnectionPoint* point;
+    uint32_t cookie;
+    int active;
+} Source;
+
+/* The caller owns even partially acquired interfaces until cleanup. */
+static int OpenSource(IEcoInterfaceBus1* bus, Source* src) {
+    if (bus->pVTbl->QueryComponent(bus, &CID_EcoMaxMin, 0, &IID_IEcoMaxMin,
+                                   (void**)&src->object) || !src->object) { return 0; }
+    if (src->object->pVTbl->QueryInterface(src->object, &IID_IEcoUnknown,
+                                            (void**)&src->identity) || !src->identity) { return 0; }
+    if (src->object->pVTbl->QueryInterface(src->object, &IID_IEcoConnectionPointContainer,
+                                            (void**)&src->container) || !src->container) { return 0; }
+    return !src->container->pVTbl->FindConnectionPoint(src->container, &IID_IEcoMaxMinEvents,
+                                                       &src->point) && src->point;
+}
+
+/* A cookie is meaningful only on the point that issued it. */
+static int Disconnect(Source* src) {
+    if (!src->active) { return 1; }
+    if (src->point->pVTbl->Unadvise(src->point, src->cookie)) { return 0; }
+    src->active = 0;
+    return 1;
+}
+
+/* Render only fields actually recorded by the callbacks. */
+static void PrintEvents(const TestSink* sink) {
+    unsigned i;
+    for (i = 0; i < sink->count && i < 2; ++i) {
+        const EventRecord* r = &sink->records[i];
+        const char* op = r->operation == ECO_MAXMIN_MAX ? "MAX" :
+                         r->operation == ECO_MAXMIN_MIN ? "MIN" : "?";
+        printf("      SINK    %s(%s, %s", r->kind == EVENT_COMPARE ? "OnCompare" : "OnSelect",
+               op, r->type == ECO_MAXMIN_INT ? "INT" : "?");
+        if (r->kind == EVENT_SELECT) { printf(", %u", (unsigned)r->operand); }
+        puts(")");
+    }
+}
+
+/* One synchronous call per step. The expected schedule is independent of callbacks. */
+static int DemoStep(Source* src, TestSink* sink, unsigned step, Totals* totals) {
+    int a = -5, b = 9, value, valid;
+    int maximum = step % 2 != 0;
+    int expectEvents = step == 1 || step == 2 || step == 4;
+    unsigned refs = sink->refs;
+    const char* method = maximum ? "MaxInt" : "MinInt";
+    sink->count = 0;
+    printf("[%u/6] CLIENT  %c.%s(%d, %d)\n", step, maximum ? 'X' : 'Y', method, a, b);
+    value = maximum ? src->object->pVTbl->MaxInt(src->object, a, b)
+                    : src->object->pVTbl->MinInt(src->object, a, b);
+    PrintEvents(sink);
+    totals->events += sink->count;
+    valid = expectEvents ? CheckEvents(sink, method, maximum ? ECO_MAXMIN_MAX : ECO_MAXMIN_MIN,
+                                       ECO_MAXMIN_INT, maximum ? 2 : 1) : sink->count == 0;
+    valid = valid && value == (maximum ? b : a) && refs == sink->refs && src->active == expectEvents;
+    printf("      CLIENT  result=%d  events=%u  %s\n", value, sink->count, valid ? "PASS" : "FAIL");
+    if (valid) { ++totals->steps; }
+    return valid;
+}
+
+/* Keep both identities alive and one stack sink valid through the last release. */
+static int16_t CheckSharedSink(IEcoInterfaceBus1* bus, Totals* totals) {
+    Source src[2] = {{0}, {0}};
+    TestSink sink = {{&Sink_VTbl}, 1, 0, {{EVENT_COMPARE, 0, 0, 0}, {EVENT_COMPARE, 0, 0, 0}}, 0};
+    IEcoUnknown* shared = 0;
+    unsigned i, phase;
+    int16_t status = 42;
+    const char* action = "create X and Y";
+    if (!OpenSource(bus, &src[0]) || !OpenSource(bus, &src[1]) ||
+        src[0].identity == src[1].identity || src[0].point == src[1].point) { goto Cleanup; }
+    puts("INIT  X and Y distinct | shared sink A");
+    action = "query sink";
+    if (sink.iface.pVTbl->QueryInterface(&sink.iface, &IID_IEcoUnknown, (void**)&shared) ||
+        !shared || sink.refs != 2) { goto Cleanup; }
+    action = "subscribe";
+    for (i = 0; i < 2; ++i) {
+        if (src[i].point->pVTbl->Advise(src[i].point, shared, &src[i].cookie)) { goto Cleanup; }
+        src[i].active = 1;
+        if (!src[i].cookie || sink.refs != 3 + i) { goto Cleanup; }
+        printf("LINK  %c -> A  cookie=%u  active=%d\n", 'X' + (int)i,
+               (unsigned)src[i].cookie, src[0].active + src[1].active);
+    }
+    for (phase = 0; phase < 3; ++phase) {
+        if (phase) {
+            action = "unsubscribe";
+            i = phase - 1;
+            if (!Disconnect(&src[i]) || sink.refs != 4 - phase) { goto Cleanup; }
+            printf("OFF   %c       cookie=%u  active=%d\n", 'X' + (int)i,
+                   (unsigned)src[i].cookie, src[0].active + src[1].active);
+        }
+        action = "demo step";
+        for (i = 0; i < 2; ++i) {
+            if (!DemoStep(&src[i], &sink, 2 * phase + i + 1, totals)) { goto Cleanup; }
+        }
+    }
+    status = 0;
+    action = "cleanup";
+Cleanup:
+    for (i = 0; i < 2; ++i) {
+        if (!Disconnect(&src[i])) { status = 43; }
+        if (src[i].point) { src[i].point->pVTbl->Release(src[i].point); }
+        if (src[i].container) { src[i].container->pVTbl->Release(src[i].container); }
+        if (src[i].identity) { src[i].identity->pVTbl->Release(src[i].identity); }
+        if (src[i].object && src[i].object->pVTbl->Release(src[i].object) != 0) { status = 43; }
+    }
+    if (shared) { shared->pVTbl->Release(shared); }
+    printf("CLOSE sink refs=%u  expected=1\n", (unsigned)sink.refs);
+    if (sink.refs != 1) { status = 43; }
+    if (status) { fprintf(stderr, "FAIL: %s (code %d)\n", action, (int)status); }
+    return status;
+}
+
 /* All cases use the component through its interface (not direct calls). */
 int16_t EcoMain(IEcoUnknown* pIUnk) {
     IEcoSystem1* pISys = 0;
@@ -362,9 +481,11 @@ int16_t EcoMain(IEcoUnknown* pIUnk) {
     int16_t result;
     int16_t status = 0;
 
-    if (pIUnk == 0) { return 10; }
+    Totals totals = {0, 0, 0, 0, 0};
+    puts("Lab 3 — Eco.MaxMin — Variant 26");
+    if (pIUnk == 0) { status = 10; goto Release; }
     result = pIUnk->pVTbl->QueryInterface(pIUnk, &GID_IEcoSystem, (void**)&pISys);
-    if (result != 0 || pISys == 0) { return 11; }
+    if (result != 0 || pISys == 0) { status = 11; goto Release; }
     result = pISys->pVTbl->QueryInterface(pISys, &IID_IEcoInterfaceBus1, (void**)&pIBus);
     if (result != 0 || pIBus == 0) { status = 12; goto Release; }
 
@@ -377,28 +498,45 @@ int16_t EcoMain(IEcoUnknown* pIUnk) {
     result = pIBus->pVTbl->QueryComponent(pIBus, &CID_EcoMaxMin, 0, &IID_IEcoMaxMin, (void**)&pIMaxMin);
     if (result != 0 || pIMaxMin == 0) { status = 14; goto Release; }
 
+    puts("INIT  system, bus and Eco.MaxMin ready");
     if (pIMaxMin->pVTbl->MaxInt(pIMaxMin, -5, 9) != 9) { status = 21; goto Release; }
+    ++totals.basic;
     if (pIMaxMin->pVTbl->MinInt(pIMaxMin, -5, 9) != -5) { status = 22; goto Release; }
+    ++totals.basic;
     if (pIMaxMin->pVTbl->MaxInt(pIMaxMin, 7, 7) != 7) { status = 23; goto Release; }
+    ++totals.basic;
     if (pIMaxMin->pVTbl->MinInt(pIMaxMin, 7, 7) != 7) { status = 24; goto Release; }
+    ++totals.basic;
     if (pIMaxMin->pVTbl->MaxLong(pIMaxMin, -1234567891L, 1234567890L) != 1234567890L) { status = 25; goto Release; }
+    ++totals.basic;
     if (pIMaxMin->pVTbl->MinLong(pIMaxMin, -1234567891L, 1234567890L) != -1234567891L) { status = 26; goto Release; }
+    ++totals.basic;
     if (pIMaxMin->pVTbl->MaxFloat(pIMaxMin, -1.25f, 5.5f) != 5.5f) { status = 27; goto Release; }
+    ++totals.basic;
     if (pIMaxMin->pVTbl->MinFloat(pIMaxMin, -1.25f, 5.5f) != -1.25f) { status = 28; goto Release; }
+    ++totals.basic;
     if (pIMaxMin->pVTbl->MaxDouble(pIMaxMin, 9.5, -7.125) != 9.5) { status = 29; goto Release; }
+    ++totals.basic;
     if (pIMaxMin->pVTbl->MinDouble(pIMaxMin, 9.5, -7.125) != -7.125) { status = 30; goto Release; }
+    ++totals.basic;
     if (pIMaxMin->pVTbl->MaxLongDouble(pIMaxMin, 2.75L, 2.75L) != 2.75L) { status = 31; goto Release; }
+    ++totals.basic;
     if (pIMaxMin->pVTbl->MinLongDouble(pIMaxMin, 2.75L, 2.75L) != 2.75L) { status = 32; goto Release; }
+    ++totals.basic;
 
-    puts("PASS: 12 Eco.MaxMin UnitTest checks");
-    status = CheckLab3(pIMaxMin);
+    status = CheckLab3(pIMaxMin, &totals);
     pIMaxMin = 0;
-    if (status == 0) { puts("PASS: Lab 3 connection point and event checks"); }
+    if (!status) { status = CheckSharedSink(pIBus, &totals); }
 
 Release:
     if (status != 0 && status < 40) { fprintf(stderr, "FAIL: EcoMain exit code %d\n", (int)status); }
     if (pIMaxMin != 0) { pIMaxMin->pVTbl->Release(pIMaxMin); }
     if (pIBus != 0) { pIBus->pVTbl->Release(pIBus); }
     if (pISys != 0) { pISys->pVTbl->Release(pISys); }
+    if (!status && (totals.basic != 12 || totals.cases != 30 || totals.cycles != 100 ||
+                    totals.steps != 6 || totals.events != 6)) { status = 44; }
+    printf("TOTAL LR1=%u/12  cases=%u/30  cycles=%u/100  demo=%u/6  callbacks=%u/6\n",
+           totals.basic, totals.cases, totals.cycles, totals.steps, totals.events);
+    puts(status ? "ALL=FAIL" : "ALL=ok");
     return status;
 }

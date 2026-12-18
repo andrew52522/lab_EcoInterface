@@ -300,6 +300,12 @@ static int16_t ECOCALLMETHOD Point_Advise(IEcoConnectionPoint* me, IEcoUnknown* 
         return ERR_ECO_FAIL;
     }
     sink->pVTbl->AddRef(sink);
+    /* AddRef can itself complete another Advise. Keep that subscription. */
+    if (owner->sink != 0) {
+        sink->pVTbl->Release(sink);
+        events->pVTbl->Release(events);
+        return ERR_ECO_FAIL;
+    }
     owner->sink = sink;
     if (++owner->cookie == 0) { ++owner->cookie; }
     *cookie = owner->cookie;
